@@ -10,6 +10,8 @@
 //!   freehand polygon Lasso selection, 8-handle selection box, Mass Fragmentation, Structure Perspective,
 //!   Reaction Atom Mapping, Clean Up Reaction, Multi-document MDI tabs, 537 official nicknames, and 12 formats
 
+#[cfg(target_arch = "wasm32")]
+mod web;
 mod chem_db;
 mod chem_ops;
 mod command_palette;
@@ -195,6 +197,8 @@ enum MdiDragMode {
 }
 
 struct OpenDocTab {
+    #[cfg(target_arch = "wasm32")]
+    web_id: u32,
     doc: InteractiveDocument,
     file_path: Option<String>,
     meta_title: String,
@@ -236,6 +240,8 @@ impl OpenDocTab {
         let cascade = ((offset_idx % 8) as f32) * 24.0;
         let title = doc.name.clone();
         Self {
+            #[cfg(target_arch = "wasm32")]
+            web_id: web::next_id(),
             doc,
             file_path: None,
             meta_title: title,
@@ -454,7 +460,7 @@ impl ChiralCraftApp {
         let mut monomer_lib = MonomerLibrary::default();
         monomer_lib.populate_builtin_defaults();
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let user_config = if cfg!(test) { UserConfig::default() } else { UserConfig::load() };
+        let user_config = if cfg!(any(test, target_arch = "wasm32")) { UserConfig::default() } else { UserConfig::load() };
         let initial_theme = match user_config.theme.as_str() {
             "dark" => UiTheme::DarkChrome,
             "slide" => UiTheme::DarkSlide,
@@ -1046,6 +1052,10 @@ impl ChiralCraftApp {
     }
 
     /// Real disk-backed `File > Save` (`Ctrl+S`): writes to existing `file_path` (or round-trip SVG) or prompts `Save As`.
+    #[cfg(target_arch = "wasm32")]
+    fn do_save_action(&mut self) { web::request("save"); }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn do_save_action(&mut self) {
         if self.roundtrip_svg_path.is_some() {
             if let Err(e) = self.save_roundtrip_svg() {
@@ -4213,6 +4223,9 @@ fn mol_bbox(mol: &ChemMolecule) -> (f64, f64, f64, f64) {
 }
 
 impl eframe::App for ChiralCraftApp {
+    #[cfg(target_arch = "wasm32")]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.roundtrip_svg_path.is_some() {
             let _ = self.save_roundtrip_svg();
@@ -8308,6 +8321,12 @@ impl ChiralCraftApp {
                     });
                 });
             }
+            #[cfg(target_arch = "wasm32")]
+            ActiveDialog::OpenFile => {
+                web::request("open");
+                self.dialog = ActiveDialog::None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             ActiveDialog::OpenFile => {
                 egui::Window::new("Open").collapsible(false).default_width(420.0).show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -8513,6 +8532,12 @@ impl ChiralCraftApp {
                     if ui.button("OK").clicked() { self.dialog = ActiveDialog::None; }
                 });
             }
+            #[cfg(target_arch = "wasm32")]
+            ActiveDialog::SaveAs => {
+                web::request("save-as");
+                self.dialog = ActiveDialog::None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             ActiveDialog::SaveAs => {
                 egui::Window::new("Save As").collapsible(false).default_width(460.0).show(ctx, |ui| {
                     ui.label("Format (.cdxml, .cdx, .mol, .sdf, .rxn, .svg, .png, .pdf, .eps, .emf, .cml, .ct, .tgf, .skc, .sln, .inchi):");
@@ -9059,6 +9084,10 @@ fn print_cli_help() {
     );
 }
 
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let bt = std::backtrace::Backtrace::force_capture();

@@ -1105,6 +1105,10 @@ impl Default for ChemDbState {
 impl ChemDbState {
     /// Launch a non-blocking search on a background thread.
     pub fn start_search(&mut self, ctx: &egui::Context) {
+        if cfg!(target_arch = "wasm32") {
+            self.status = "Online compound search is available in the desktop edition.".into();
+            return;
+        }
         let q = self.query.trim().to_string();
         if q.is_empty() {
             self.status = "Enter a search query first.".to_string();
@@ -1173,6 +1177,7 @@ impl ChemDbState {
 
     /// Fetch curated 2D SDF on demand for a selected PubChem hit that didn't get eagerly loaded.
     pub fn ensure_pubchem_sdf(&mut self, hit_idx: usize, ctx: &egui::Context) {
+        if cfg!(target_arch = "wasm32") { return; }
         let Some(hit) = self.hits.get_mut(hit_idx) else {
             return;
         };
@@ -1823,6 +1828,7 @@ impl LiveNameResolver {
         caption_id: Option<u32>,
         ctx: &egui::Context,
     ) -> Option<String> {
+        if cfg!(target_arch = "wasm32") { return None; }
         let key = smiles.trim().to_string();
         if key.is_empty() {
             return None;

@@ -18,3 +18,8 @@ chiralcraft-formats = { path = "../chiralcraft-formats" }
 chiralcraft-doc = { path = "../chiralcraft-doc" }
 eframe = "0.31"
 egui = "0.31"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"] }
