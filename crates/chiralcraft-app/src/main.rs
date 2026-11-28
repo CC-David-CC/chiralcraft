@@ -274,6 +274,9 @@ impl OpenDocTab {
             win_pos: Vec2::new(24.0 + cascade, 18.0 + cascade),
             win_size: Vec2::new(760.0, 620.0),
             scroll: Vec2::ZERO,
+            #[cfg(target_arch = "wasm32")]
+            maximized: web::compact_viewport(),
+            #[cfg(not(target_arch = "wasm32"))]
             maximized: false,
             minimized: false,
         }

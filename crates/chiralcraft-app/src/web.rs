@@ -7,6 +7,13 @@ thread_local! {
     static REQUEST: Cell<&'static str> = const { Cell::new("") };
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
 }
+pub fn compact_viewport() -> bool {
+    web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+        .is_some_and(|width| width < 580.0)
+}
+
 pub fn next_id() -> u32 { NEXT_ID.with(|n| n.replace(n.get() + 1)) }
 pub fn request(action: &'static str) { REQUEST.with(|r| r.set(action)); }
 
@@ -18,7 +25,13 @@ fn with_app<T>(f: impl FnOnce(&mut ChiralCraftApp) -> T) -> Result<T, JsValue> {
 #[wasm_bindgen]
 pub async fn start_editor(canvas: web_sys::HtmlCanvasElement) -> Result<(), JsValue> {
     let runner = RUNNER.with(Clone::clone);
-    runner.start(canvas, Default::default(), Box::new(|_| Ok(Box::new(ChiralCraftApp::new())))).await
+    runner.start(canvas, Default::default(), Box::new(|_| {
+        let mut app = ChiralCraftApp::new();
+        if compact_viewport() {
+            app.show_right_dock = false;
+        }
+        Ok(Box::new(app))
+    })).await
 }
 #[wasm_bindgen]
 pub fn project_identity() -> Result<u32, JsValue> { with_app(|a| a.tab().web_id) }
