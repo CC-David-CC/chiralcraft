@@ -9,6 +9,7 @@ try {
     workspace_ready:() => true,
     project_identity:editor.project_identity,
     project_dirty:editor.project_dirty,
+    workspace_dirty:editor.workspace_dirty,
     take_file_request:editor.take_file_request,
     open_project(name, bytes) {
       editor.open_cdxml(name, new TextDecoder('utf-8', {fatal:true}).decode(bytes));

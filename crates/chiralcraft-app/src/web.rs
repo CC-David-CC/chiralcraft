@@ -25,13 +25,20 @@ pub fn project_identity() -> Result<u32, JsValue> { with_app(|a| a.tab().web_id)
 #[wasm_bindgen]
 pub fn project_dirty() -> Result<bool, JsValue> { with_app(|a| a.doc().is_dirty()) }
 #[wasm_bindgen]
+pub fn workspace_dirty() -> Result<bool, JsValue> { with_app(|a| a.tabs.iter().any(|tab| tab.doc.is_dirty())) }
+#[wasm_bindgen]
 pub fn take_file_request() -> String { REQUEST.with(|r| r.replace("")).to_string() }
 #[wasm_bindgen]
 pub fn open_cdxml(name: &str, text: &str) -> Result<(), JsValue> {
     let parsed = CdxmlDocument::parse(text).map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
     let mut doc = InteractiveDocument::from_cdxml(&parsed);
     doc.name = name.to_string();
-    with_app(|a| { *a.tab_mut() = OpenDocTab::new(doc); })
+    with_app(|a| {
+        let index = a.tabs.len();
+        a.tabs.push(OpenDocTab::new_at(doc, index));
+        a.active_tab = index;
+        a.sanitize_state();
+    })
 }
 #[wasm_bindgen]
 pub fn project_xml() -> Result<String, JsValue> { with_app(|a| a.doc().to_cdxml().to_xml_string()) }
