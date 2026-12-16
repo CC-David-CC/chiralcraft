@@ -63,6 +63,14 @@
 
 <br>
 
+## ChiralCraft in WebOS
+
+Open a single-page CDXML drawing from Files. The page fits the window on opening and adapts when tiled. Use the zoom controls for a closer look and **View → Show Document** to fit the page again. **Save As** updates the active drawing caption and the WebOS title. **Export SVG** creates a drawing for other apps.
+
+In a December 16, 2026 Chromium guest preview, both **NVIDIA RTX PRO 6000** and **SwiftShader** software rendering passed. We opened a carbon dioxide drawing, moved its atoms, saved a new CDXML file, exported SVG, reopened from Files, tiled, maximized and saved another copy within 12 seconds of launch. Both double bonds, all three shifted atom positions and the 612 × 792 point page survived. The properties panel correctly identified carbon dioxide. This example still triggers a drawing warning about a central carbon with collinear bonds.
+
+**Keep the original for multi-page files.** Separate CDXML pages flatten into one scene. Signed-in storage, touch controls and agent operation need separate checks. Guest files are temporary. See the [window checks](docs/webos-qa/PROJECT-VIEW.md) and [page limitations](docs/webos-qa/PAGE-BOUNDS.md).
+
 ## Features
 
 Every screenshot below is the real ChiralCraft desktop application captured directly from its GPU framebuffer (`chiralcraft --screenshot`).

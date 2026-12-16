@@ -523,6 +523,32 @@ pub fn is_fallback_chemical_name(name: &str) -> bool {
     t.is_empty() || t.starts_with("Compound (")
 }
 
+/// Recognize only plain O=C=O. The generic chain rule treats a terminal
+/// carbon with one or more double-bonded oxygens as an aldehyde.
+fn is_plain_carbon_dioxide(mol: &ChemMolecule) -> bool {
+    if mol.atoms.len() != 3 || mol.bonds.len() != 2 {
+        return false;
+    }
+    if mol.atoms.iter().any(|a| {
+        a.is_query || a.is_unspecified_label || a.label.is_some()
+            || a.charge != 0 || a.radical != 0 || a.isotope != 0
+            || a.valence_override.is_some() || a.explicit_num_hydrogens.unwrap_or(0) != 0
+    }) {
+        return false;
+    }
+    let Some(c) = mol.atoms.iter().position(|a| a.z == 6) else {
+        return false;
+    };
+    // With exactly two bonds, each of the two other atoms must be a
+    // distinct oxygen double-bonded to this same carbon, in either order.
+    mol.atoms.iter().enumerate().all(|(i, atom)| {
+        i == c || (atom.z == 8 && mol.bonds.iter().any(|b| {
+            b.order == 2 && ((b.begin_atom == c && b.end_atom == i)
+                || (b.begin_atom == i && b.end_atom == c))
+        }))
+    })
+}
+
 /// Converts a `ChemMolecule` into its IUPAC or canonical preferred chemical name!
 pub fn molecule_to_name(mol: &ChemMolecule, smiles: &str, dict: &NameDictionary) -> String {
     if mol.atoms.is_empty() {
@@ -595,6 +621,7 @@ pub fn molecule_to_name(mol: &ChemMolecule, smiles: &str, dict: &NameDictionary)
         ("C4H9N", 0, 0, 5) if mol.bonds.len() == 5 => return "pyrrolidine".to_string(),
         ("C4H8O", 0, 0, 5) if mol.bonds.len() == 5 => return "oxolane (THF)".to_string(),
         ("C4H8O2", 0, 0, 6) if mol.bonds.len() == 6 => return "1,4-dioxane".to_string(),
+        ("CO2", 0, 0, 3) if is_plain_carbon_dioxide(mol) => return "carbon dioxide".to_string(),
         ("H2O", 0, 0, 1) => return "water".to_string(),
         ("H3N", 0, 0, 1) => return "ammonia".to_string(),
         ("CH4", 0, 0, 1) => return "methane".to_string(),
@@ -1391,6 +1418,61 @@ pub fn make_simple_chain(n: usize) -> ChemMolecule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn carbon_dioxide_drawing() -> ChemMolecule {
+        let mut mol = ChemMolecule::new();
+        for (id, z) in [(3, 8), (4, 6), (5, 8)] {
+            mol.add_atom(ChemAtom::new(id, z));
+        }
+        mol.add_bond(6, 0, 1, 2, BondDisplay::Solid);
+        mol.add_bond(7, 1, 2, 2, BondDisplay::Solid);
+        mol
+    }
+
+    #[test]
+    fn names_plain_carbon_dioxide() {
+        let mut dict = NameDictionary::with_builtins();
+        let mut mol = carbon_dioxide_drawing();
+        assert_eq!(molecule_to_name(&mol, "O=C=O", &dict), "carbon dioxide");
+        mol.atoms.swap(0, 1);
+        mol.bonds[1].begin_atom = 0;
+        mol.bonds.reverse();
+        mol.atoms[0].explicit_num_hydrogens = Some(0);
+        assert_eq!(molecule_to_name(&mol, "C(=O)=O", &dict), "carbon dioxide");
+        dict.add_entry("My drawing", "C(=O)=O");
+        assert_eq!(molecule_to_name(&mol, "C(=O)=O", &dict), "My drawing");
+    }
+
+    #[test]
+    fn carbon_dioxide_requires_unambiguous_connectivity() {
+        let dict = NameDictionary::with_builtins();
+        let mut methanal = carbon_dioxide_drawing();
+        methanal.atoms.pop();
+        methanal.bonds.pop();
+        assert_eq!(molecule_to_name(&methanal, "O=C", &dict), "methanal (formaldehyde)");
+
+        // A stale string, an alternate topology or uncertain atom metadata
+        // must not cause the drawing to be identified as carbon dioxide.
+        let alter: &[fn(&mut ChemMolecule)] = &[
+            |m| m.bonds[1].order = 1,
+            |m| m.bonds[1].end_atom = 0,
+            |m| m.bonds[1].begin_atom = 0,
+            |m| m.atoms[2].charge = -1,
+            |m| m.atoms[1].radical = 1,
+            |m| m.atoms[1].isotope = 13,
+            |m| m.atoms[0].is_query = true,
+            |m| m.atoms[0].is_unspecified_label = true,
+            |m| m.atoms[2].label = Some("R".into()),
+            |m| m.atoms[1].valence_override = Some(4),
+            |m| m.atoms[2].explicit_num_hydrogens = Some(1),
+            |m| m.atoms[1].z = 7,
+        ];
+        for change in alter {
+            let mut mol = carbon_dioxide_drawing();
+            change(&mut mol);
+            assert_ne!(molecule_to_name(&mol, "O=C=O", &dict), "carbon dioxide");
+        }
+    }
 
     #[test]
     fn test_iupac_name_to_smiles_and_structure_to_name() {

@@ -3,7 +3,8 @@ import init, * as editor from './engine.js';
 try {
   await init();
   await editor.start_editor(document.querySelector('canvas'));
-  let lastSnapshot;
+  let pending;
+  let serial = 0;
   const encoder = new TextEncoder();
   window.wasmBindings = {
     workspace_ready:() => true,
@@ -16,12 +17,18 @@ try {
       return true;
     },
     project_snapshot() {
-      lastSnapshot = editor.project_xml();
-      return {bytes:encoder.encode(lastSnapshot), revision:String(editor.project_identity())};
+      const xml = editor.project_xml();
+      const revision = String(++serial);
+      pending = {xml, revision, tab:editor.project_identity()};
+      return {bytes:encoder.encode(xml), revision};
     },
-    project_saved(id) {
-      if (String(editor.project_identity()) !== id || editor.project_xml() !== lastSnapshot) return false;
-      editor.project_saved();
+    project_saved(revision, name) {
+      if (!pending || pending.revision !== revision) return false;
+      const saved = pending;
+      pending = undefined;
+      if (typeof name !== 'string' || !name.trim() || /[/\\\x00-\x1f]/.test(name) ||
+          editor.project_identity() !== saved.tab || editor.project_xml() !== saved.xml) return false;
+      editor.project_saved(name);
       return true;
     },
     export_drawing:() => ({name:'Structure.svg', bytes:encoder.encode(editor.export_svg())}),

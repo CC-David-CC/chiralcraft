@@ -12,6 +12,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod hosted_view;
 mod chem_db;
 mod chem_ops;
 mod command_palette;
@@ -199,16 +201,14 @@ enum MdiDragMode {
 struct OpenDocTab {
     #[cfg(target_arch = "wasm32")]
     web_id: u32,
+    #[cfg(target_arch = "wasm32")]
+    web_zoom: hosted_view::Zoom,
     doc: InteractiveDocument,
     file_path: Option<String>,
     meta_title: String,
     meta_author: String,
     meta_subject: String,
     meta_comments: String,
-    paper_size: String,
-    landscape: bool,
-    page_width_pt: f64,
-    page_height_pt: f64,
     selected_mols: Vec<usize>,
     groups: Vec<Vec<usize>>,
     reaction_atom_maps: HashMap<(usize, usize), u32>,
@@ -236,22 +236,30 @@ struct OpenDocTab {
 }
 
 impl OpenDocTab {
+    // Files supplies a display name after a successful write. It must not
+    // change the serialized document between snapshot and acknowledgement.
+    fn caption(&self) -> &str {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(name) = self.file_path.as_deref() {
+            return name;
+        }
+        &self.doc.name
+    }
+
     fn new_at(doc: InteractiveDocument, offset_idx: usize) -> Self {
         let cascade = ((offset_idx % 8) as f32) * 24.0;
         let title = doc.name.clone();
         Self {
             #[cfg(target_arch = "wasm32")]
             web_id: web::next_id(),
+            #[cfg(target_arch = "wasm32")]
+            web_zoom: hosted_view::Zoom::default(),
             doc,
             file_path: None,
             meta_title: title,
             meta_author: String::new(),
             meta_subject: String::new(),
             meta_comments: String::new(),
-            paper_size: "US Letter".to_string(),
-            landscape: false,
-            page_width_pt: 540.0,
-            page_height_pt: 719.75,
             selected_mols: Vec::new(),
             groups: Vec::new(),
             reaction_atom_maps: HashMap::new(),
@@ -282,12 +290,13 @@ impl OpenDocTab {
         }
     }
 
+    fn page_bounds(&self) -> [f64; 4] {
+        self.doc.imported_page_bounds().unwrap_or([0.0, 0.0, 540.0, 719.75])
+    }
+
     fn effective_page_size_pt(&self) -> (f64, f64) {
-        if self.landscape {
-            (self.page_height_pt, self.page_width_pt)
-        } else {
-            (self.page_width_pt, self.page_height_pt)
-        }
+        let [left, top, right, bottom] = self.page_bounds();
+        (right - left, bottom - top)
     }
 
     fn new(doc: InteractiveDocument) -> Self {
@@ -298,6 +307,10 @@ impl OpenDocTab {
 struct ChiralCraftApp {
     tabs: Vec<OpenDocTab>,
     active_tab: usize,
+    #[cfg(target_arch = "wasm32")]
+    last_view: Option<u32>,
+    #[cfg(target_arch = "wasm32")]
+    hosted_context: Option<egui::Context>,
     next_untitled_num: usize,
     tool: Tool,
     active_flyout: ActiveFlyout,
@@ -476,6 +489,10 @@ impl ChiralCraftApp {
         Self {
             tabs: vec![OpenDocTab::new(doc)],
             active_tab: 0,
+            #[cfg(target_arch = "wasm32")]
+            last_view: None,
+            #[cfg(target_arch = "wasm32")]
+            hosted_context: None,
             next_untitled_num: 2,
             tool: Tool::SolidBond,
             active_flyout: ActiveFlyout::None,
@@ -1140,14 +1157,15 @@ impl ChiralCraftApp {
 
     /// Selection-aware `Object > Center on Page` using the active document's real page size.
     fn do_center_on_page_action(&mut self) {
-        let (pw, ph) = self.tab().effective_page_size_pt();
+        let [left, top, right, bottom] = self.tab().page_bounds();
         let targets = self.target_mol_indices();
         if targets.is_empty() {
             return;
         }
         self.doc_mut().apply_scene_tx("Center on Page", |s, _| {
             let mut subset: Vec<ChemMolecule> = targets.iter().filter_map(|&mi| s.molecules.get(mi).cloned()).collect();
-            center_on_page(&mut subset, pw, ph);
+            // center_on_page targets half of each argument measured from zero.
+            center_on_page(&mut subset, left + right, top + bottom);
             for (&mi, updated) in targets.iter().zip(subset.into_iter()) {
                 if let Some(slot) = s.molecules.get_mut(mi) {
                     *slot = updated;
@@ -4052,6 +4070,8 @@ impl ChiralCraftApp {
                     let (pw, ph) = self.tab().effective_page_size_pt();
                     self.zoom = ((ws.x - 30.0) / (pw as f32)).min((ws.y - 45.0) / (ph as f32)).clamp(0.4, 4.0);
                     self.tab_mut().scroll = Vec2::ZERO;
+                    #[cfg(target_arch = "wasm32")]
+                    { self.tab_mut().web_zoom = hosted_view::Zoom::show_document(); }
                 }
                 7 => self.zoom = (self.zoom * 1.25).min(6.0),
                 _ => self.zoom = (self.zoom * 0.8).max(0.4),
@@ -4241,6 +4261,42 @@ impl eframe::App for ChiralCraftApp {
 }
 
 impl ChiralCraftApp {
+    fn draw_studio_dock(&mut self, ctx: &egui::Context, molecule: Option<&ChemMolecule>, live_nm_opt: Option<&str>) {
+        if self.show_right_dock {
+            let mut dock_open = self.show_right_dock;
+            let mut dock_tab = self.dock_tab;
+            let mut rear_op = self.rear_opacity;
+            let mut cross_gap = self.crossing_clearance_pt;
+            let mut exp_opts = self.export_opts;
+            let dock_act = {
+                let doc = &mut self.tabs[self.active_tab].doc;
+                show_right_studio_dock(
+                    ctx,
+                    &mut dock_open,
+                    &mut dock_tab,
+                    molecule,
+                    live_nm_opt,
+                    &mut self.quantum,
+                    &mut doc.scene.tables,
+                    &mut doc.scene.tlc_plates,
+                    &mut rear_op,
+                    &mut cross_gap,
+                    &mut exp_opts,
+                )
+            };
+            let dock_toggled = dock_open != self.show_right_dock;
+            self.show_right_dock = dock_open;
+            self.dock_tab = dock_tab;
+            self.rear_opacity = rear_op;
+            self.crossing_clearance_pt = cross_gap;
+            self.export_opts = exp_opts;
+            if dock_toggled {
+                self.persist_user_config();
+            }
+            self.handle_dock_quantum_action(ctx, dock_act);
+        }
+    }
+
     fn render_ui_frame(&mut self, ctx: &egui::Context) {
         if !self.style_initialized {
             Self::apply_theme(ctx, self.ui_theme);
@@ -4861,6 +4917,8 @@ impl ChiralCraftApp {
                             let (pw, ph) = self.tab().effective_page_size_pt();
                             self.zoom = ((ws.x - 30.0) / (pw as f32)).min((ws.y - 45.0) / (ph as f32)).clamp(0.4, 4.0);
                             self.tab_mut().scroll = Vec2::ZERO;
+                            #[cfg(target_arch = "wasm32")]
+                            { self.tab_mut().web_zoom = hosted_view::Zoom::show_document(); }
                             ui.close_menu();
                         }
                         if ui.button("Magnify\tF7").clicked() { self.zoom = (self.zoom * 1.25).min(6.0); ui.close_menu(); }
@@ -5640,7 +5698,7 @@ impl ChiralCraftApp {
                             .tabs
                             .iter()
                             .enumerate()
-                            .map(|(idx, t)| format!("{} {}{}", idx + 1, t.doc.name, if t.doc.is_dirty() { " *" } else { "" }))
+                            .map(|(idx, t)| format!("{} {}{}", idx + 1, t.caption(), if t.doc.is_dirty() { " *" } else { "" }))
                             .collect();
                         for (idx, name) in tab_names.iter().enumerate() {
                             if ui.selectable_label(idx == self.active_tab, name).clicked() {
@@ -6024,6 +6082,14 @@ impl ChiralCraftApp {
                 });
             });
 
+        // Reserve the real, resizable dock width before measuring the hosted desk.
+        // In a narrow host keep the user's dock preference for the next wide frame.
+        #[cfg(target_arch = "wasm32")]
+        if self.show_right_dock && !web::compact_viewport() {
+            let molecule = self.active_mol().cloned();
+            self.draw_studio_dock(ctx, molecule.as_ref(), status_live_name.as_deref());
+        }
+
         // ---- 5. Central MDI Desk + Moveable/Resizeable Document Windows ----
         let desk_bg = match self.ui_theme {
             UiTheme::ClassicLight => CD_DESK_GRAY,
@@ -6068,7 +6134,7 @@ impl ChiralCraftApp {
                     painter.text(
                         tr.left_center() + Vec2::new(8.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        &t.doc.name,
+                        t.caption(),
                         FontId::proportional(11.0),
                         Color32::from_gray(70),
                     );
@@ -6085,6 +6151,7 @@ impl ChiralCraftApp {
                 // Active MDI document geometry (moveable, resizeable, minimizable, maximizable!)
                 let is_min = self.tab().minimized;
                 let is_max = self.tab().maximized;
+                #[cfg(not(target_arch = "wasm32"))]
                 if !is_max && !is_min {
                     let max_x = (desk_rect.width() - 120.0).max(0.0);
                     let max_y = (desk_rect.height() - 40.0).max(0.0);
@@ -6103,7 +6170,15 @@ impl ChiralCraftApp {
                 } else if is_max {
                     desk_rect.shrink(1.0)
                 } else {
-                    Rect::from_min_size(desk_rect.min + self.tab().win_pos, self.tab().win_size)
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { Rect::from_min_size(desk_rect.min + self.tab().win_pos, self.tab().win_size) }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let tab = self.tab();
+                        let (x, w) = hosted_view::frame_axis(tab.win_pos.x, tab.win_size.x, desk_rect.width());
+                        let (y, h) = hosted_view::frame_axis(tab.win_pos.y, tab.win_size.y, desk_rect.height());
+                        Rect::from_min_size(desk_rect.min + Vec2::new(x, y), Vec2::new(w, h))
+                    }
                 };
 
                 let title_rect = Rect::from_min_size(
@@ -6125,7 +6200,7 @@ impl ChiralCraftApp {
                 painter.text(
                     title_rect.left_center() + Vec2::new(20.0, 0.0),
                     egui::Align2::LEFT_CENTER,
-                    format!("{}{}", self.doc().name, if self.doc().is_dirty() { " *" } else { "" }),
+                    format!("{}{}", self.tab().caption(), if self.doc().is_dirty() { " *" } else { "" }),
                     FontId::proportional(11.5),
                     Color32::BLACK,
                 );
@@ -6169,6 +6244,18 @@ impl ChiralCraftApp {
                 let (base_pw, base_ph) = self.tab().effective_page_size_pt();
                 let wp = self.doc().scene.header_footer.width_pages.max(1) as f32;
                 let hp = self.doc().scene.header_footer.height_pages.max(1) as f32;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let id = self.tab().web_id;
+                    let switched = self.last_view.replace(id) != Some(id);
+                    let panned = self.tab().scroll != Vec2::ZERO;
+                    let zoom = self.zoom;
+                    self.zoom = self.tab_mut().web_zoom.layout(
+                        zoom, switched, panned, [view_rect.width(), view_rect.height()],
+                        [base_pw as f32 * wp, base_ph as f32 * hp],
+                    );
+                    if zoom != self.zoom { ctx.request_repaint(); }
+                }
                 let page_w = (base_pw as f32) * wp * self.zoom;
                 let page_h = (base_ph as f32) * hp * self.zoom;
                 let max_scroll_x = (page_w - view_rect.width()).max(0.0);
@@ -6179,8 +6266,9 @@ impl ChiralCraftApp {
                     t.scroll.y = t.scroll.y.clamp(0.0, max_scroll_y);
                 }
                 let scroll_px = self.tab().scroll;
-                let page_origin = view_rect.min - scroll_px;
-                let page_sheet = Rect::from_min_size(page_origin, Vec2::new(page_w, page_h));
+                let page_sheet = Rect::from_min_size(view_rect.min - scroll_px, Vec2::new(page_w, page_h));
+                let [left, top, _, _] = self.tab().page_bounds();
+                let page_origin = page_sheet.min - Vec2::new(left as f32, top as f32) * self.zoom;
 
                 // Draw genuine horizontal & vertical cm rulers when `View > Show Rulers` is active!
                 if self.show_rulers {
@@ -6203,7 +6291,7 @@ impl ChiralCraftApp {
                     let cm_px = 28.3465_f32 * self.zoom;
                     let max_cm_x = ((base_pw as f32 * wp) / 28.3465).ceil() as i32;
                     for half in 0..=(max_cm_x * 2) {
-                        let x = page_origin.x + (half as f32) * 0.5 * cm_px;
+                        let x = page_sheet.min.x + (half as f32) * 0.5 * cm_px;
                         if x < h_ruler.min.x - 10.0 || x > h_ruler.max.x + 10.0 { continue; }
                         let tick_h = if half % 2 == 0 { 7.0 } else { 4.0 };
                         hp_r.line_segment([Pos2::new(x, h_ruler.max.y - tick_h), Pos2::new(x, h_ruler.max.y)], Stroke::new(1.0_f32, Color32::from_gray(80)));
@@ -6217,7 +6305,7 @@ impl ChiralCraftApp {
                     vp_r.rect_stroke(v_ruler, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)), egui::StrokeKind::Inside);
                     let max_cm_y = ((base_ph as f32 * hp) / 28.3465).ceil() as i32;
                     for half in 0..=(max_cm_y * 2) {
-                        let y = page_origin.y + (half as f32) * 0.5 * cm_px;
+                        let y = page_sheet.min.y + (half as f32) * 0.5 * cm_px;
                         if y < v_ruler.min.y - 10.0 || y > v_ruler.max.y + 10.0 { continue; }
                         let tick_w = if half % 2 == 0 { 7.0 } else { 4.0 };
                         vp_r.line_segment([Pos2::new(v_ruler.max.x - tick_w, y), Pos2::new(v_ruler.max.x, y)], Stroke::new(1.0_f32, Color32::from_gray(80)));
@@ -6246,7 +6334,7 @@ impl ChiralCraftApp {
                 vp_painter.rect_stroke(page_sheet, 0.0, Stroke::new(1.0_f32, Color32::from_gray(145)), egui::StrokeKind::Inside);
                 // Multi-page tiled boundaries (`P17` WidthPages x HeightPages dashed lines)
                 for px_i in 1..(self.doc().scene.header_footer.width_pages.max(1)) {
-                    let x = page_origin.x + (px_i as f32) * (base_pw as f32) * self.zoom;
+                    let x = page_sheet.min.x + (px_i as f32) * (base_pw as f32) * self.zoom;
                     let mut y = page_sheet.min.y;
                     while y < page_sheet.max.y {
                         vp_painter.line_segment([Pos2::new(x, y), Pos2::new(x, (y + 6.0).min(page_sheet.max.y))], Stroke::new(1.0_f32, Color32::from_gray(180)));
@@ -6254,7 +6342,7 @@ impl ChiralCraftApp {
                     }
                 }
                 for py_i in 1..(self.doc().scene.header_footer.height_pages.max(1)) {
-                    let y = page_origin.y + (py_i as f32) * (base_ph as f32) * self.zoom;
+                    let y = page_sheet.min.y + (py_i as f32) * (base_ph as f32) * self.zoom;
                     let mut x = page_sheet.min.x;
                     while x < page_sheet.max.x {
                         vp_painter.line_segment([Pos2::new(x, y), Pos2::new((x + 6.0).min(page_sheet.max.x), y)], Stroke::new(1.0_f32, Color32::from_gray(180)));
@@ -6303,7 +6391,7 @@ impl ChiralCraftApp {
                     let cm_px = 28.3465 * self.zoom;
                     let mut cm = 0;
                     while (cm as f32) * cm_px < page_w {
-                        let x = page_origin.x + (cm as f32) * cm_px;
+                        let x = page_sheet.min.x + (cm as f32) * cm_px;
                         if x >= view_rect.min.x && x <= view_rect.max.x {
                             vp_painter.line_segment([Pos2::new(x, ruler_h.min.y + 6.0), Pos2::new(x, ruler_h.max.y)], Stroke::new(1.0_f32, Color32::GRAY));
                             vp_painter.text(Pos2::new(x + 2.0, ruler_h.min.y + 2.0), egui::Align2::LEFT_TOP, format!("{cm}"), FontId::proportional(8.0), Color32::DARK_GRAY);
@@ -6361,6 +6449,8 @@ impl ChiralCraftApp {
                                 let old_z = self.zoom;
                                 let new_z = (old_z * (1.0 + scroll_delta.y * 0.0025)).clamp(0.4, 6.0);
                                 self.zoom = new_z;
+                                #[cfg(target_arch = "wasm32")]
+                                self.tab_mut().web_zoom.manual(new_z);
                                 let new_scroll_x = (dx as f32) * new_z - (pos.x - view_rect.min.x);
                                 let new_scroll_y = (dy as f32) * new_z - (pos.y - view_rect.min.y);
                                 let t = self.tab_mut();
@@ -7972,7 +8062,7 @@ impl ChiralCraftApp {
             }
         }
         if self.show_diff_window {
-            let tab_names: Vec<String> = self.tabs.iter().map(|t| t.doc.name.clone()).collect();
+            let tab_names: Vec<String> = self.tabs.iter().map(|t| t.caption().to_owned()).collect();
             let diff_act = show_diff_compare_window(
                 ctx,
                 &mut self.show_diff_window,
@@ -8044,40 +8134,8 @@ impl ChiralCraftApp {
         // ---- 6f. Unified Right-Side Tabbed Studio Dock + Quantum Chemistry Floating Window ----
         let q_win_act = show_quantum_window(ctx, &mut self.quantum, active_mol_clone.as_ref());
         self.handle_dock_quantum_action(ctx, q_win_act);
-        if self.show_right_dock {
-            let mut dock_open = self.show_right_dock;
-            let mut dock_tab = self.dock_tab;
-            let mut rear_op = self.rear_opacity;
-            let mut cross_gap = self.crossing_clearance_pt;
-            let mut exp_opts = self.export_opts;
-            let live_nm_opt = active_mol_clone.as_ref().map(|_| active_name_str.as_str());
-            let dock_act = {
-                let doc = &mut self.tabs[self.active_tab].doc;
-                show_right_studio_dock(
-                    ctx,
-                    &mut dock_open,
-                    &mut dock_tab,
-                    active_mol_clone.as_ref(),
-                    live_nm_opt,
-                    &mut self.quantum,
-                    &mut doc.scene.tables,
-                    &mut doc.scene.tlc_plates,
-                    &mut rear_op,
-                    &mut cross_gap,
-                    &mut exp_opts,
-                )
-            };
-            let dock_toggled = dock_open != self.show_right_dock;
-            self.show_right_dock = dock_open;
-            self.dock_tab = dock_tab;
-            self.rear_opacity = rear_op;
-            self.crossing_clearance_pt = cross_gap;
-            self.export_opts = exp_opts;
-            if dock_toggled {
-                self.persist_user_config();
-            }
-            self.handle_dock_quantum_action(ctx, dock_act);
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_studio_dock(ctx, active_mol_clone.as_ref(), active_mol_clone.as_ref().map(|_| active_name_str.as_str()));
 
         // ---- 6c. Live PubChem / ChEMBL Chemical Database Search Window ----
         self.chem_db_state.poll();
@@ -8579,26 +8637,35 @@ impl ChiralCraftApp {
             }
             ActiveDialog::PageSetup => {
                 egui::Window::new("Page Setup").collapsible(false).default_width(340.0).show(ctx, |ui| {
-                    let mut paper = self.tab().paper_size.clone();
-                    egui::ComboBox::from_label("Paper Size").selected_text(&paper).show_ui(ui, |ui| {
-                        for (name, w, h) in [
-                            ("US Letter", 540.0_f64, 719.75_f64),
-                            ("A4", 523.3_f64, 769.9_f64),
-                            ("US Legal", 540.0_f64, 936.0_f64),
-                            ("Tabloid", 720.0_f64, 1152.0_f64),
-                        ] {
-                            if ui.selectable_value(&mut paper, name.to_string(), name).clicked() {
-                                self.tab_mut().page_width_pt = w;
-                                self.tab_mut().page_height_pt = h;
+                    let [left, top, right, bottom] = self.tab().page_bounds();
+                    let (w, h) = (right - left, bottom - top);
+                    let mut landscape = w > h;
+                    let (mut width, mut height) = (w.min(h), w.max(h));
+                    let sizes = [
+                        ("US Letter", 540.0_f64, 719.75_f64),
+                        ("A4", 523.3_f64, 769.9_f64),
+                        ("US Legal", 540.0_f64, 936.0_f64),
+                        ("Tabloid", 720.0_f64, 1152.0_f64),
+                    ];
+                    let mut paper = sizes.iter().find(|&&(_, pw, ph)| {
+                        (width - pw).abs() < 0.001 && (height - ph).abs() < 0.001
+                    }).map_or("Custom", |s| s.0);
+                    egui::ComboBox::from_label("Paper Size").selected_text(paper).show_ui(ui, |ui| {
+                        for (name, pw, ph) in sizes {
+                            if ui.selectable_value(&mut paper, name, name).clicked() {
+                                (width, height) = (pw, ph);
                             }
                         }
                     });
-                    self.tab_mut().paper_size = paper;
                     ui.horizontal(|ui| {
                         ui.label("Orientation:");
-                        ui.radio_value(&mut self.tab_mut().landscape, false, "Portrait");
-                        ui.radio_value(&mut self.tab_mut().landscape, true, "Landscape");
+                        ui.radio_value(&mut landscape, false, "Portrait");
+                        ui.radio_value(&mut landscape, true, "Landscape");
                     });
+                    let dims = if landscape { (height, width) } else { (width, height) };
+                    if dims != (w, h) && !self.doc_mut().set_page_bounds([left, top, left + dims.0, top + dims.1]) {
+                        ui.label("This size exceeds the page coordinate limits.");
+                    }
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut self.doc_mut().scene.header_footer.width_pages).range(1..=4).prefix("Pages Wide: "));
                         ui.add(egui::DragValue::new(&mut self.doc_mut().scene.header_footer.height_pages).range(1..=4).prefix("Pages Tall: "));
@@ -8608,8 +8675,8 @@ impl ChiralCraftApp {
                     if ui.button("OK").clicked() {
                         self.status_msg = format!(
                             "Page Setup: {} ({})",
-                            self.tab().paper_size,
-                            if self.tab().landscape { "Landscape" } else { "Portrait" }
+                            paper,
+                            if ew > eh { "Landscape" } else { "Portrait" }
                         );
                         self.dialog = ActiveDialog::None;
                     }
@@ -9551,7 +9618,9 @@ mod tests {
         assert_eq!(app2.doc().scene.molecules.len(), 1);
         assert_eq!(app2.clipboard_mols.len(), 1);
         // Landscape Page Setup swaps effective width & height
-        app2.tab_mut().landscape = true;
+        let (width, height) = app2.tab().effective_page_size_pt();
+        assert!(app2.doc_mut().set_page_bounds([0.0, 0.0, height, width]));
+        assert_eq!(app2.tab().effective_page_size_pt(), (height, width));
         let (ew, eh) = app2.tab().effective_page_size_pt();
         assert!(ew > eh);
         // Real disk-backed Save writes directly to file_path

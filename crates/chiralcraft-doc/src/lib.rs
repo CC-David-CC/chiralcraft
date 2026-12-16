@@ -287,6 +287,51 @@ pub struct AromaticCircle {
     pub radius: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PageLayout {
+    page: Option<[f64; 4]>,
+    root: Option<[f64; 4]>,
+}
+
+impl PageLayout {
+    const DEFAULT: [f64; 4] = [0.0, 0.0, 540.0, 719.75];
+
+    fn valid([left, top, right, bottom]: [f64; 4]) -> bool {
+        // Stay within the editor's signed 16.16 point coordinate domain.
+        // In particular, never pass an unbounded extent to the ruler loops.
+        let range = (i32::MIN as f64 / 65536.0)..=(i32::MAX as f64 / 65536.0);
+        [left, top, right, bottom].iter().all(|v| range.contains(v))
+            && right - left >= 1.0 / 65536.0 && bottom - top >= 1.0 / 65536.0
+    }
+
+    fn parse(value: &str) -> Option<[f64; 4]> {
+        let mut tokens = value.split_whitespace();
+        let mut bounds = [0.0; 4];
+        for value in &mut bounds {
+            *value = tokens.next()?.parse().ok()?;
+        }
+        (tokens.next().is_none() && Self::valid(bounds)).then_some(bounds)
+    }
+
+    fn from_cdxml(doc: &CdxmlDocument) -> Self {
+        // The interactive scene flattens separate pages. Never apply the
+        // size of one arbitrarily selected page to their combined contents.
+        let mut pages = doc.elements.iter().filter(|el| el.tag == "page");
+        let Some(page) = pages.next() else { return Self::default() };
+        if page.parent != Some(doc.root) || pages.next().is_some() {
+            return Self::default();
+        }
+        Self {
+            page: page.attr("BoundingBox").and_then(Self::parse),
+            root: doc.elements.get(doc.root).and_then(|el| el.attr("BoundingBox")).and_then(Self::parse),
+        }
+    }
+
+    fn attribute([left, top, right, bottom]: [f64; 4]) -> String {
+        format!(" BoundingBox=\"{left} {top} {right} {bottom}\"")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DocumentScene {
     pub captions: Vec<CaptionNode>,
@@ -299,6 +344,8 @@ pub struct DocumentScene {
     pub tlc_plates: Vec<SceneTlcPlate>,
     pub energy_profiles: Vec<EnergyProfile>,
     pub header_footer: PageHeaderFooter,
+    /// Page and root coordinates are independent and follow scene undo/redo.
+    pub page_layout: PageLayout,
     pub expanded_residues: Vec<ExpandedResidue>,
 }
 
@@ -329,6 +376,29 @@ pub struct InteractiveDocument {
 }
 
 impl InteractiveDocument {
+    /// Current single-page [left, top, right, bottom] in points, including
+    /// deliberate Page Setup changes. None means use the legacy default page.
+    pub fn imported_page_bounds(&self) -> Option<[f64; 4]> {
+        self.scene.page_layout.page
+    }
+
+    /// Record an undoable Page Setup change without moving drawing coordinates.
+    /// Invalid bounds and unchanged dimensions leave the dirty flag untouched.
+    pub fn set_page_bounds(&mut self, bounds: [f64; 4]) -> bool {
+        let prior = self.imported_page_bounds().unwrap_or(PageLayout::DEFAULT);
+        if !PageLayout::valid(bounds) || bounds == prior {
+            return false;
+        }
+        self.apply_scene_tx("Page Setup", |scene, _| {
+            let layout = &mut scene.page_layout;
+            if layout.root.is_some() && layout.root == layout.page {
+                layout.root = Some(bounds);
+            }
+            layout.page = Some(bounds);
+        });
+        true
+    }
+
     pub fn new_saved_seed(name: &str, settings: DocumentSettings) -> Self {
         Self {
             name: name.to_string(),
@@ -714,6 +784,7 @@ impl InteractiveDocument {
             tlc_plates,
             energy_profiles,
             header_footer: extract_page_header_footer(cdxml),
+            page_layout: PageLayout::from_cdxml(cdxml),
             expanded_residues: Vec::new(),
         };
         let mut doc = Self::new_saved_seed(&name, settings);
@@ -728,7 +799,8 @@ impl InteractiveDocument {
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
         let mut page_attrs = format!(
-            " id=\"1\"\n BoundingBox=\"0 0 540 719.75\"\n WidthPages=\"{}\"\n HeightPages=\"{}\"",
+            " id=\"1\"\n{}\n WidthPages=\"{}\"\n HeightPages=\"{}\"",
+            PageLayout::attribute(self.imported_page_bounds().unwrap_or(PageLayout::DEFAULT)),
             self.scene.header_footer.width_pages.max(1),
             self.scene.header_footer.height_pages.max(1),
         );
@@ -739,7 +811,8 @@ impl InteractiveDocument {
             page_attrs.push_str(&format!("\n Footer=\"{}\"", escape_xml_attr(ftr)));
         }
         out.push_str(&format!(
-            "<CDXML\n CreationProgram=\"{}\"\n Name=\"{}\"\n InterpretChemically=\"{}\"\n LabelFont=\"3\"\n LabelSize=\"{:.2}\"\n CaptionFont=\"3\"\n CaptionSize=\"{:.2}\"\n HashSpacing=\"{:.2}\"\n MarginWidth=\"{:.2}\"\n LineWidth=\"{:.2}\"\n BoldWidth=\"{:.2}\"\n BondLength=\"{:.2}\"\n BondSpacing=\"{:.0}\"\n ChainAngle=\"{:.0}\"\n LabelJustification=\"{}\"\n color=\"0\"\n bgcolor=\"1\"\n><colortable>\n<color r=\"1\" g=\"1\" b=\"1\"/>\n<color r=\"0\" g=\"0\" b=\"0\"/>\n</colortable><fonttable>\n<font id=\"3\" charset=\"iso-8859-1\" name=\"{}\"/>\n</fonttable><page{}\n>",
+            "<CDXML{}\n CreationProgram=\"{}\"\n Name=\"{}\"\n InterpretChemically=\"{}\"\n LabelFont=\"3\"\n LabelSize=\"{:.2}\"\n CaptionFont=\"3\"\n CaptionSize=\"{:.2}\"\n HashSpacing=\"{:.2}\"\n MarginWidth=\"{:.2}\"\n LineWidth=\"{:.2}\"\n BoldWidth=\"{:.2}\"\n BondLength=\"{:.2}\"\n BondSpacing=\"{:.0}\"\n ChainAngle=\"{:.0}\"\n LabelJustification=\"{}\"\n color=\"0\"\n bgcolor=\"1\"\n><colortable>\n<color r=\"1\" g=\"1\" b=\"1\"/>\n<color r=\"0\" g=\"0\" b=\"0\"/>\n</colortable><fonttable>\n<font id=\"3\" charset=\"iso-8859-1\" name=\"{}\"/>\n</fonttable><page{}\n>",
+            self.scene.page_layout.root.map(PageLayout::attribute).unwrap_or_default(),
             escape_xml_attr(&self.settings.creation_program),
             escape_xml_attr(&self.name),
             if self.settings.interpret_chemically { "yes" } else { "no" },
@@ -4072,6 +4145,101 @@ pub fn clean_up_structure_preserving_stereo(
         "Double-bond E/Z stereochemistry inverted during cleanup"
     );
     let _ = CcVal::compute(mol);
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn open(xml: &str) -> InteractiveDocument {
+        InteractiveDocument::from_cdxml(&CdxmlDocument::parse(xml).unwrap())
+    }
+
+    fn reopen(doc: &InteractiveDocument) -> InteractiveDocument {
+        open(&doc.to_cdxml().to_xml_string())
+    }
+
+    #[test]
+    fn page_dimensions_round_trip_after_an_edit() {
+        for bounds in [
+            [0.0, 0.0, 612.0, 792.0],
+            [0.0, 0.0, 841.89, 595.28],
+            [-18.125, 12.5, 702.25, 1164.75],
+        ] {
+            let input = format!(
+                r#"<CDXML BoundingBox="5 6 120 80"><page id="1"{}><t id="2" p="55 52"><s>Label</s></t></page></CDXML>"#,
+                PageLayout::attribute(bounds),
+            );
+            let mut doc = open(&input);
+            assert_eq!(doc.imported_page_bounds(), Some(bounds));
+            assert!(!doc.is_dirty());
+            doc.apply_scene_tx("Move label", |scene, _| scene.captions[0].x += 3.0);
+            doc.save();
+            let copy = reopen(&doc);
+            assert_eq!(copy.imported_page_bounds(), Some(bounds));
+            assert_eq!(copy.scene.page_layout.root, Some([5.0, 6.0, 120.0, 80.0]));
+            assert_eq!((copy.scene.captions[0].x, copy.scene.captions[0].y), (58.0, 52.0));
+            assert_eq!(reopen(&copy).imported_page_bounds(), Some(bounds));
+        }
+    }
+
+    #[test]
+    fn page_setup_is_undoable_and_respects_independent_root_bounds() {
+        let mut doc = open(r#"<CDXML BoundingBox="10 20 622 812"><page BoundingBox="10 20 622 812"/></CDXML>"#);
+        let before = [10.0, 20.0, 622.0, 812.0];
+        let after = [10.0, 20.0, 802.0, 632.0];
+        assert!(!doc.set_page_bounds(before));
+        assert!(!doc.set_page_bounds([0.0, 0.0, f64::NAN, 100.0]));
+        assert!(!doc.is_dirty());
+        assert!(doc.set_page_bounds(after));
+        assert!(doc.is_dirty());
+        assert_eq!(doc.undo_menu_label(), "Undo Page Setup");
+        assert_eq!(reopen(&doc).scene.page_layout.root, Some(after));
+        assert!(doc.undo());
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.imported_page_bounds(), Some(before));
+        assert!(doc.redo());
+        doc.save();
+        assert!(doc.set_page_bounds(before));
+        assert!(doc.revert());
+        assert_eq!(doc.imported_page_bounds(), Some(after));
+        assert!(!doc.is_dirty());
+
+        let mut independent = open(r#"<CDXML BoundingBox="1 2 3 4"><page BoundingBox="0 0 400 500"/></CDXML>"#);
+        assert!(independent.set_page_bounds(after));
+        assert_eq!(reopen(&independent).scene.page_layout.root, Some([1.0, 2.0, 3.0, 4.0]));
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_page_dimensions_use_the_existing_default() {
+        for value in ["", "0 0 612", "0 0 612 792 8", "10 0 10 792", "10 0 5 20",
+                      "0 0 100 -30", "0 0 1e-50 80", "0 0 NaN 792", "0 0 612 inf",
+                      "0 0 612 bad", "0 0 1e200 792"] {
+            let doc = open(&format!(r#"<CDXML><page BoundingBox="{value}"/></CDXML>"#));
+            assert_eq!(doc.imported_page_bounds(), None, "{value}");
+            assert_eq!(reopen(&doc).imported_page_bounds(), Some(PageLayout::DEFAULT));
+        }
+        for input in [
+            r#"<CDXML BoundingBox="1 2 3 4"><page/></CDXML>"#,
+            r#"<CDXML><page BoundingBox="0 0 612 792"/><page BoundingBox="0 0 700 800"/></CDXML>"#,
+            r#"<CDXML><group><page BoundingBox="0 0 612 792"/></group></CDXML>"#,
+        ] {
+            let doc = open(input);
+            assert_eq!(doc.imported_page_bounds(), None);
+            assert_eq!(reopen(&doc).imported_page_bounds(), Some(PageLayout::DEFAULT));
+        }
+    }
+
+    #[test]
+    fn sheet_counts_are_separate_from_bounds() {
+        let doc = open(r#"<CDXML><page BoundingBox=" 0  0  523.3 769.9 " WidthPages="2" HeightPages="3" Header="Test"/></CDXML>"#);
+        let copy = reopen(&doc);
+        assert_eq!(copy.imported_page_bounds(), Some([0.0, 0.0, 523.3, 769.9]));
+        assert_eq!(copy.scene.page_layout.root, None);
+        assert_eq!(copy.scene.header_footer.width_pages, 2);
+        assert_eq!(copy.scene.header_footer.height_pages, 3);
+        assert_eq!(copy.scene.header_footer.header.as_deref(), Some("Test"));
+    }
 }
 
 #[cfg(test)]
